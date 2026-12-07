@@ -110,13 +110,26 @@ The `.app` and zip are local workspace artifacts and were not published or submi
 
 - There is no server, live catalog sync, SMS provider, social auth provider, or legal document content.
 - Add-to-cart and challenge Earn feedback are transient; they do not persist or change the member balance.
-- Burmese localization is an optional PDF bonus and is not implemented. GitHub Actions CI runs formatting, analysis, and the unit/widget suite on pushes, pull requests, and manual dispatch.
+- Burmese localization is an optional PDF bonus and is not implemented. GitHub Actions CI runs formatting, analysis, and the guarded unit/widget suite on pushes, pull requests, and manual dispatch. `tool/verify_test_run.dart` checks Flutter's JSON events for suite coverage, completed tests, skipped tests, and successful runner completion.
 - The current forced-offline iOS integration path passed. A physical system airplane-mode/relaunch check remains unverified.
 - Flutter 3.47.9 / Dart 3.13.7 is the latest stable release confirmed upstream; formatting, analysis, lockfile resolution and the full unit/widget suite passed. Integration and platform build checks used Flutter 3.47.5 / Dart 3.13.4.
 - Layouts are tested at a compact 320×667 logical-pixel viewport with text scale 1.3, not every physical 4.7–6.9 inch device size.
 - The bundled original food photos approximate the reference imagery; they are not photos of the client’s actual products or shops. Two Welcome tiles use those generated donut photos; the other two use vector illustrations.
 - Android release APK signing is for the demo, and only arm64 is packaged.
 - No repository was published, and no email or external submission was made.
+
+## CI false-positive demonstration
+
+Before the integrity guard, this workflow only trusted `flutter test`'s exit code. Flutter exits successfully when a test is marked skipped, so a green run could omit a test without telling CI to fail. Reproduce that failure temporarily by adding `test/ci_skip_demo_test.dart` with:
+
+    import 'package:flutter_test/flutter_test.dart';
+
+    void main() {
+      test('the body never runs', () => fail('unexpected execution'),
+          skip: 'demonstrate a silent CI skip');
+    }
+
+Run `flutter test --concurrency=1 test/ci_skip_demo_test.dart`: it exits successfully with the test skipped. Then run `dart run tool/verify_test_run.dart test/ci_skip_demo_test.dart`: it exits nonzero and reports the skipped test. Delete the temporary fixture afterward. I reproduced both results: the original command returned 0 with “All tests skipped,” while the guard returned 1. The full guarded suite then passed with 110 tests across 19 files and no skips. In CI, the guard runs without file arguments, compares discovered test files with the repository's full `test/**/_test.dart` inventory, and rejects skipped tests, incomplete events, empty suites, and unsuccessful runner completion.
 
 ## Time spent
 
