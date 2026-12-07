@@ -97,7 +97,12 @@ Future<void> main(List<String> arguments) async {
               event['skipped'] == true || event['result'] == 'skipped';
           if (isSkipped) {
             skipped++;
-            stderr.writeln('Skipped test: ${test['name'] ?? 'unknown test'}');
+            final testName = test['name']?.toString() ?? 'unknown test';
+            final suitePath = suiteId is int ? suitePathsById[suiteId] : null;
+            final location = suitePath == null
+                ? testName
+                : '${_relativePath(suitePath)}: $testName';
+            stderr.writeln('Skipped test: $location');
           } else if (event['result'] != 'success') {
             failed++;
             stderr.writeln('Failed test: ${test['name'] ?? 'unknown test'}');
