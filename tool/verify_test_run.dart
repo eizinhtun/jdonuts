@@ -13,7 +13,6 @@ Future<void> main(List<String> arguments) async {
 
   final result = await Process.run('flutter', [
     'test',
-    '--no-pub',
     '--reporter=json',
     '--concurrency=1',
     ...arguments,
