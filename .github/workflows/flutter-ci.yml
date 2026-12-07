@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -22,6 +23,16 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
 
+      - name: Verify checked-out commit
+        shell: bash
+        run: |
+          actual="$(git rev-parse HEAD)"
+          if [[ "$actual" != "$GITHUB_SHA" ]]; then
+            echo "::error::Checkout commit $actual does not match event commit $GITHUB_SHA"
+            exit 1
+          fi
+          echo "Testing source commit $actual"
+
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
@@ -33,6 +44,15 @@ jobs:
       - name: Install dependencies
         run: flutter pub get --enforce-lockfile
 
+      - name: Verify tested source tree is unchanged
+        shell: bash
+        run: |
+          if [[ -n "$(git status --porcelain)" ]]; then
+            git status --short
+            echo "::error::Dependency setup changed the checked-out source tree"
+            exit 1
+          fi
+
       - name: Check formatting
         run: dart format --output=none --set-exit-if-changed lib test integration_test tool
 
@@ -41,3 +61,152 @@ jobs:
 
       - name: Run unit and widget tests with integrity checks
         run: dart run tool/verify_test_run.dart
+
+  build-and-provenance:
+    name: Build and verify artifact provenance
+    needs: analyze-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Verify checked-out commit
+        shell: bash
+        run: |
+          actual="$(git rev-parse HEAD)"
+          if [[ "$actual" != "$GITHUB_SHA" ]]; then
+            echo "::error::Checkout commit $actual does not match event commit $GITHUB_SHA"
+            exit 1
+          fi
+          echo "Building source commit $actual"
+
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+          cache: true
+          pub-cache: true
+
+      - name: Configure Flutter to use the pinned JDK
+        run: flutter config --jdk-dir "$JAVA_HOME"
+
+      - name: Install dependencies
+        run: flutter pub get --enforce-lockfile
+
+      - name: Verify build source tree is unchanged
+        shell: bash
+        run: |
+          if [[ -n "$(git status --porcelain)" ]]; then
+            git status --short
+            echo "::error::Dependency setup changed the checked-out source tree"
+            exit 1
+          fi
+
+      - name: Prime and measure incremental build
+        id: incremental-build
+        shell: bash
+        run: |
+          flutter build apk --release --target-platform android-arm64
+          SECONDS=0
+          flutter build apk --release --target-platform android-arm64
+          echo "duration=$SECONDS" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/jdonuts-build-comparison"
+          cp build/app/outputs/flutter-apk/app-release.apk \
+            "$RUNNER_TEMP/jdonuts-build-comparison/incremental.apk"
+
+      - name: Measure clean build and verify configuration
+        shell: bash
+        run: |
+          flutter clean
+          flutter pub get --enforce-lockfile
+          SECONDS=0
+          flutter build apk --release --target-platform android-arm64
+          clean_build_seconds="$SECONDS"
+          mkdir -p build/ci-artifacts
+          cp "$RUNNER_TEMP/jdonuts-build-comparison/incremental.apk" \
+            build/ci-artifacts/jdonuts-arm64-incremental.apk
+          cp build/app/outputs/flutter-apk/app-release.apk \
+            build/ci-artifacts/jdonuts-arm64-clean.apk
+          python3 tool/verify_build_artifact.py compare \
+            --incremental-apk build/ci-artifacts/jdonuts-arm64-incremental.apk \
+            --clean-apk build/ci-artifacts/jdonuts-arm64-clean.apk \
+            --expected-commit "$GITHUB_SHA" \
+            --expected-flutter-version '3.47.9' \
+            --expected-dart-version '3.13.7' \
+            --expected-java-major 17 \
+            --incremental-build-seconds "${{ steps.incremental-build.outputs.duration }}" \
+            --clean-build-seconds "$clean_build_seconds" \
+            --output-dir build/ci-artifacts
+
+      - name: Create signed GitHub build attestation
+        if: github.event_name != 'pull_request' && github.event.repository.private == false
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            build/ci-artifacts/jdonuts-arm64-incremental.apk
+            build/ci-artifacts/jdonuts-arm64-clean.apk
+            build/ci-artifacts/provenance.json
+            build/ci-artifacts/SHA256SUMS
+
+      - name: Upload APKs and provenance manifest
+        uses: actions/upload-artifact@v7
+        with:
+          name: jdonuts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/ci-artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+  audit-uploaded-artifact:
+    name: Audit uploaded artifact
+    needs: build-and-provenance
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Verify checked-out commit
+        shell: bash
+        run: |
+          actual="$(git rev-parse HEAD)"
+          if [[ "$actual" != "$GITHUB_SHA" ]]; then
+            echo "::error::Checkout commit $actual does not match event commit $GITHUB_SHA"
+            exit 1
+          fi
+
+      - name: Download APKs and provenance manifest
+        uses: actions/download-artifact@v7
+        with:
+          name: jdonuts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: downloaded-artifact
+
+      - name: Verify downloaded artifact and provenance
+        run: |
+          python3 tool/verify_build_artifact.py audit \
+            --incremental-apk downloaded-artifact/jdonuts-arm64-incremental.apk \
+            --clean-apk downloaded-artifact/jdonuts-arm64-clean.apk \
+            --manifest downloaded-artifact/provenance.json \
+            --expected-commit "$GITHUB_SHA" \
+            --expected-flutter-version '3.47.9' \
+            --expected-dart-version '3.13.7' \
+            --expected-java-major 17

@@ -110,7 +110,7 @@ The `.app` and zip are local workspace artifacts and were not published or submi
 
 - There is no server, live catalog sync, SMS provider, social auth provider, or legal document content.
 - Add-to-cart and challenge Earn feedback are transient; they do not persist or change the member balance.
-- Burmese localization is an optional PDF bonus and is not implemented. GitHub Actions CI runs formatting, analysis, and the guarded unit/widget suite on pushes, pull requests, and manual dispatch. `tool/verify_test_run.dart` checks Flutter's JSON events for suite coverage, completed tests, skipped tests, and successful runner completion.
+- Burmese localization is an optional PDF bonus and is not implemented. GitHub Actions CI runs formatting, analysis, guarded tests, an Android release build, and an uploaded-artifact audit on pushes, pull requests, and manual dispatch.
 - The current forced-offline iOS integration path passed. A physical system airplane-mode/relaunch check remains unverified.
 - Flutter 3.47.9 / Dart 3.13.7 is the latest stable release confirmed upstream; formatting, analysis, lockfile resolution and the full unit/widget suite passed. Integration and platform build checks used Flutter 3.47.5 / Dart 3.13.4.
 - Layouts are tested at a compact 320×667 logical-pixel viewport with text scale 1.3, not every physical 4.7–6.9 inch device size.
@@ -118,9 +118,19 @@ The `.app` and zip are local workspace artifacts and were not published or submi
 - Android release APK signing is for the demo, and only arm64 is packaged.
 - No repository was published, and no email or external submission was made.
 
-## CI false-positive demonstration
+## CI/CD integrity demonstration
 
-Before the integrity guard, this workflow only trusted `flutter test`'s exit code. Flutter exits successfully when a test is marked skipped, so a green run could omit a test without telling CI to fail. Reproduce that failure temporarily by adding `test/ci_skip_demo_test.dart` with:
+The original workflow stopped after analysis and tests. It had no build job, no artifact to inspect, and no check that the checked-out source matched the event commit. A successful test exit code could also hide skipped tests. The updated workflow verifies the checkout SHA in each job, runs tests through `tool/verify_test_run.dart`, and only builds after the test job succeeds (`needs: analyze-and-test`). The test guard compares Flutter's JSON events with the complete `test/**/_test.dart` inventory and rejects skipped tests, incomplete events, empty suites, or unsuccessful runner completion.
+
+The clean-source check also exposed `.flutter-plugins-dependencies`: Flutter generates it with machine-specific absolute paths, but it was tracked in Git. The repository now ignores and untracks that generated file while retaining the local copy, so dependency setup does not make a clean checkout appear modified.
+
+The build job pins Temurin JDK 17 and Flutter 3.47.9 / Dart 3.13.7. It runs an initial Android arm64 release build to warm Gradle, records the next incremental build's duration and APK, runs `flutter clean`, resolves the locked dependencies again, then records the clean build's duration and APK. Dependency and Gradle download caches remain warm; “clean” here means Flutter build outputs were removed. `tool/verify_build_artifact.py` compares APK hashes and contents, fails if code, Flutter assets, manifest, resources, or native libraries differ, and verifies each APK's package ID, version, ABI, signing certificate, release payload, and archive integrity. It writes `provenance.json` and `SHA256SUMS` with the source commit/tree, toolchain, build inputs/configuration, timings, and APK hashes. GitHub uploads both APKs and the manifest; a dependent audit job downloads them and verifies the commit, configuration, hashes, and recorded comparison again.
+
+To demonstrate an artifact provenance failure after producing the APKs, change the `source.commit` field in `provenance.json` to a different SHA and run the audit step. It fails because the recorded commit/tree does not match the checked-out source. Fix it by regenerating the manifest from the expected commit (`$GITHUB_SHA`). I reproduced this: the tampered manifest failed with exit code 1, and the regenerated manifest passed the audit. A second reproducible false-green example is a test marked `skip`: plain `flutter test` returns success when all tests are skipped, while `tool/verify_test_run.dart` rejects that run. I reproduced that case: the plain command returned 0 with “All tests skipped,” and the guard returned 1. The normal guarded suite passed with 110 tests across 19 files and no skips.
+
+For a code-level red/green run, temporarily change `value.substring(1)` to `value.substring(2)` in `normalizePhone` in `lib/features/auth/domain/validators.dart`. The phone test and auth-flow test fail because normalization removes two digits instead of one. Fix it by restoring `substring(1)`. I ran this regression and fix; the full guarded suite then passed with 110 tests. The intentional bug is not left in the source.
+
+To repeat the skipped-test demonstration, temporarily add `test/ci_skip_demo_test.dart`:
 
     import 'package:flutter_test/flutter_test.dart';
 
@@ -129,7 +139,9 @@ Before the integrity guard, this workflow only trusted `flutter test`'s exit cod
           skip: 'demonstrate a silent CI skip');
     }
 
-Run `flutter test --concurrency=1 test/ci_skip_demo_test.dart`: it exits successfully with the test skipped. Then run `dart run tool/verify_test_run.dart test/ci_skip_demo_test.dart`: it exits nonzero and reports the skipped test. Delete the temporary fixture afterward. I reproduced both results: the original command returned 0 with “All tests skipped,” while the guard returned 1. The full guarded suite then passed with 110 tests across 19 files and no skips. In CI, the guard runs without file arguments, compares discovered test files with the repository's full `test/**/_test.dart` inventory, and rejects skipped tests, incomplete events, empty suites, and unsuccessful runner completion.
+`flutter test --concurrency=1 test/ci_skip_demo_test.dart` returns success although the body did not run. `dart run tool/verify_test_run.dart test/ci_skip_demo_test.dart` returns nonzero. Remove the temporary fixture afterward.
+
+The workflow creates a [signed GitHub build attestation](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) for all uploaded files on non-PR runs in public repositories. Pull requests and private repositories still run the commit/configuration/hash audit; attestation is skipped where the repository plan may not support GitHub artifact attestations.
 
 ## Time spent
 
